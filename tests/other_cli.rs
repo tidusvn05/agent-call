@@ -773,3 +773,147 @@ printf '%s\n' '{"type":"thread.started","thread_id":"t-3"}' '{"type":"item.start
         ]
     );
 }
+
+/// A fake launcher: records its own arguments up to `--` and the `HOME` it got, then runs the
+/// rest (the CLI and its arguments).
+fn launcher(dir: &Path) -> Vec<std::ffi::OsString> {
+    let path = fake_cli(
+        dir,
+        "launch",
+        &format!(
+            r#"printf '%s' "${{HOME:-unset}}" > "{home}"
+: > "{own}"
+while [ "$1" != -- ]; do printf '%s\n' "$1" >> "{own}"; shift; done
+shift
+exec "$@""#,
+            home = dir.join("launcher-home").display(),
+            own = dir.join("launcher-args").display(),
+        ),
+    );
+    vec![path.into(), "--sandbox-flag".into(), "--".into()]
+}
+
+fn workspace(dir: &Path) -> RunRequest {
+    RunRequest {
+        tool_policy: ToolPolicy::Workspace,
+        launcher: launcher(dir),
+        env_clear: true,
+        env: vec![
+            ("PATH".into(), std::env::var_os("PATH").unwrap()),
+            ("KB_TOKEN".into(), "secret-token".into()),
+        ],
+        mcp_servers: vec![kb_server()],
+        ..request(dir)
+    }
+}
+
+#[tokio::test]
+async fn workspace_needs_a_launcher() {
+    let dir = tempfile::tempdir().unwrap();
+    for provider in [Provider::Claude, Provider::Codex] {
+        let cli = AgentCli::with_binary(
+            provider,
+            recording_cli(dir.path(), provider.executable(), CLAUDE_OK),
+        )
+        .unwrap();
+        let req = RunRequest {
+            launcher: vec![],
+            ..workspace(dir.path())
+        };
+        let error = cli.run(req).await.unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidRequest(ref m) if m.contains("launcher")),
+            "{error}"
+        );
+        assert!(
+            !dir.path().join("args").exists(),
+            "{provider:?} never started"
+        );
+    }
+}
+
+#[tokio::test]
+async fn claude_workspace_runs_through_the_launcher_with_a_clean_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = AgentCli::with_binary(
+        Provider::Claude,
+        recording_cli(dir.path(), "claude", CLAUDE_OK),
+    )
+    .unwrap();
+    let result = cli.run(workspace(dir.path())).await.unwrap();
+    assert_eq!(result.text, "ok");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("launcher-args")).unwrap(),
+        "--sandbox-flag\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("launcher-home")).unwrap(),
+        "unset",
+        "env_clear: the caller's HOME does not reach the launcher"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("env")).unwrap(),
+        "secret-token"
+    );
+    let a = args(dir.path());
+    assert_eq!(after(&a, "--permission-mode"), ["dontAsk"]);
+    assert_eq!(
+        after(&a, "--tools"),
+        ["Bash,Read,Edit,Write,Glob,Grep,TodoWrite"]
+    );
+    assert_eq!(
+        after(&a, "--allowedTools"),
+        ["mcp__kb,Bash,Read,Edit,Write,Glob,Grep,TodoWrite"]
+    );
+    assert!(a.iter().any(|x| x == "--strict-mcp-config"));
+    assert!(
+        !a.iter().any(|x| x == "--settings"),
+        "a workspace run keeps the git status of its own repository"
+    );
+    assert!(
+        !a.iter()
+            .any(|x| x.contains("WebFetch") || x.contains("WebSearch"))
+    );
+}
+
+#[tokio::test]
+async fn codex_workspace_writes_in_cwd_and_keeps_the_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = AgentCli::with_binary(
+        Provider::Codex,
+        recording_cli(dir.path(), "codex", CODEX_OK),
+    )
+    .unwrap();
+    let result = cli.run(workspace(dir.path())).await.unwrap();
+    assert_eq!(result.text, "final");
+    let a = args(dir.path());
+    assert!(a.iter().any(|x| x == r#"sandbox_mode="workspace-write""#));
+    let disabled = after(&a, "--disable");
+    assert!(!disabled.contains(&"shell_tool") && !disabled.contains(&"unified_exec"));
+    assert!(disabled.contains(&"browser_use") && disabled.contains(&"plugins"));
+    assert!(a.iter().any(|x| x == r#"web_search="disabled""#));
+    let out = after(&a, "-o")[0];
+    assert!(
+        Path::new(out).starts_with(dir.path()),
+        "behind a launcher the output file is in cwd: {out}"
+    );
+    assert!(!Path::new(out).exists(), "and removed afterwards");
+}
+
+#[tokio::test]
+async fn read_only_policies_are_unchanged_by_a_launcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = AgentCli::with_binary(
+        Provider::Codex,
+        recording_cli(dir.path(), "codex", CODEX_OK),
+    )
+    .unwrap();
+    let req = RunRequest {
+        tool_policy: ToolPolicy::McpOnly,
+        ..workspace(dir.path())
+    };
+    cli.run(req).await.unwrap();
+    let a = args(dir.path());
+    assert!(a.iter().any(|x| x == r#"sandbox_mode="read-only""#));
+    assert!(after(&a, "--disable").contains(&"shell_tool"));
+}

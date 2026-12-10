@@ -39,6 +39,14 @@ out of the context) and Codex (shell, exec, image, browser, computer-use, apps a
 plugins features disabled, read-only sandbox, `web_search` live or disabled, user MCP servers replaced);
 Devin and OpenCode reject them and per-run MCP servers with `InvalidRequest` before starting.
 
+Since 0.6 `ToolPolicy::Workspace` makes a coding agent: Claude gets `Bash,Read,Edit,Write,Glob,Grep,TodoWrite`
+(`--tools` and `--allowedTools`, `dontAsk`, no web tools, git status of `cwd` kept) and Codex a
+`workspace-write` sandbox with its shell; Devin and OpenCode reject it. Because the agent can then read
+and change whatever the process reaches, `Workspace` is rejected with `InvalidRequest` unless the request
+has a `launcher`: a command prefix (bubblewrap, a container…) the CLI is started through. With a launcher,
+files passed to the CLI (Codex output and schema, Devin prompt) are created in `cwd`, which the launcher
+must expose at the same path. `env_clear` starts the child with only the request's `env`.
+
 Requests may persist and resume sessions (`persist_session`, `resume`; Claude, Codex and
 OpenCode) and report progress through `on_event` (`AgentEvent::TextDelta`, `Text`, `ToolUse`).
 Resuming an unknown Claude or Codex session fails with `SessionNotFound`.
