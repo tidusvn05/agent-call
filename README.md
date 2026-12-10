@@ -92,6 +92,7 @@ MCP servers to expose only the tools your application intends to allow.
 | `Default` | CLI permissions described below | ✅ | ✅ | ✅ |
 | `McpOnly` | tools of the request's `mcp_servers` | ✅ | ✅ | `InvalidRequest` |
 | `Web` | `McpOnly` plus built-in web search and fetch | ✅ | ✅ | `InvalidRequest` |
+| `Workspace` | shell, file reads and edits, `McpOnly` tools; needs a `launcher` | ✅ | ✅ | `InvalidRequest` |
 
 ```rust
 use agent_call::{McpServer, RunRequest, ToolPolicy};
@@ -121,6 +122,29 @@ before starting a process.
 and Codex. Devin and OpenCode receive those instructions before the user prompt.
 Use `AgentCli::native_system_prompt()` to check support. See [SPEC.md](SPEC.md)
 for the native command and permission contracts.
+
+### Coding agents in a sandbox
+
+`ToolPolicy::Workspace` gives the agent a shell and file edits, so it is accepted only with a
+`launcher`: a command prefix that starts the CLI inside an OS sandbox. agent-call runs
+`launcher[0] launcher[1..] <cli> <args>`; the launcher must expose `cwd` at the same path.
+Set `env_clear: true` so the sandbox gets only the variables in `env`.
+
+```rust
+let request = RunRequest {
+    prompt: "Fix the failing test and commit.".into(),
+    cwd: job_dir.clone(),
+    tool_policy: ToolPolicy::Workspace,
+    launcher: vec![
+        "bwrap".into(), "--ro-bind".into(), "/usr".into(), "/usr".into(),
+        "--bind".into(), job_dir.clone().into(), job_dir.clone().into(),
+        "--unshare-all".into(), "--die-with-parent".into(), "--".into(),
+    ],
+    env_clear: true,
+    env: vec![("PATH".into(), "/usr/bin".into()), ("HOME".into(), job_dir.join(".home").into())],
+    ..RunRequest::default()
+};
+```
 
 ## Sessions and progress events
 

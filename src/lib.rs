@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 
 mod other;
 pub use other::{AgentCli, Provider, ProviderError};
@@ -37,6 +36,14 @@ pub enum ToolPolicy {
     McpOnly,
     /// MCP tools plus the CLI's built-in web search and fetch. Supported by Claude and Codex.
     Web,
+    /// A coding agent: shell, file reads and edits, request MCP tools; no web tools. Supported by
+    /// Claude and Codex.
+    ///
+    /// The CLI's own permission checks are off (Claude) or limited to `cwd` (Codex sandbox), so
+    /// the agent can read and change anything the process can reach. It therefore needs
+    /// [`RunRequest::launcher`]: the run is rejected with [`Error::InvalidRequest`] unless an OS
+    /// sandbox (bubblewrap, a container…) wraps the CLI.
+    Workspace,
 }
 
 /// An MCP server (streamable HTTP) the agent may use during a run.
@@ -121,6 +128,18 @@ pub struct RunRequest {
     /// Called with progress while the run goes on (Claude streams text; Codex and OpenCode report
     /// whole messages and tool calls; Devin reports nothing).
     pub on_event: Option<EventHandler>,
+    /// Start the CLI through this command prefix, e.g. `["bwrap", "--ro-bind", "/usr", "/usr", …,
+    /// "--"]`: the process run is `launcher[0] launcher[1..] <cli> <args>`. Empty: the CLI itself.
+    ///
+    /// The launcher must make `cwd` visible at the same path inside, writable: with a launcher,
+    /// the files agent-call passes to a CLI (Codex output and schema, Devin prompt) are created in
+    /// `cwd` instead of the system temporary directory. `cwd`, `env` and stdin/stdout go to the
+    /// launcher, which is expected to pass them on.
+    pub launcher: Vec<OsString>,
+    /// Start the child with an empty environment: only [`RunRequest::env`] is set (`env_remove`
+    /// then has nothing to remove). Use it so a sandboxed agent does not inherit the caller's
+    /// secrets; remember `PATH` and `HOME`.
+    pub env_clear: bool,
 }
 
 impl Default for RunRequest {
@@ -140,6 +159,8 @@ impl Default for RunRequest {
             persist_session: false,
             resume: None,
             on_event: None,
+            launcher: Vec::new(),
+            env_clear: false,
         }
     }
 }
@@ -273,7 +294,7 @@ impl OpenCodeV2 {
         validate_request(&request)?;
         request.require_default_tools("OpenCode")?;
         let started = Instant::now();
-        let mut command = Command::new(&self.binary);
+        let mut command = other::command(&self.binary, &request);
         command.args(["run", "--standalone", "--format", "json"]);
         if let Some(session) = request.resume.as_deref() {
             command.arg("--session").arg(session);
@@ -286,10 +307,7 @@ impl OpenCodeV2 {
             }
             command.arg("--model").arg(model);
         }
-        for name in &request.env_remove {
-            command.env_remove(name);
-        }
-        command.envs(request.env.iter().map(|(k, v)| (k, v)));
+        other::apply_env(&mut command, &request);
         command
             .current_dir(&request.cwd)
             .stdin(Stdio::piped())

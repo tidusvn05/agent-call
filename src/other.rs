@@ -1,6 +1,6 @@
 //! Native one-shot adapters for the Claude, Codex, and Devin CLIs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -149,7 +149,7 @@ impl AgentCli {
 
     async fn run_claude(&self, request: RunRequest) -> Result<RunResult, Error> {
         let streaming = request.on_event.is_some();
-        let mut command = Command::new(&self.binary);
+        let mut command = command(&self.binary, &request);
         command.args(["-p", "--output-format"]);
         if streaming {
             command.args(["stream-json", "--verbose", "--include-partial-messages"]);
@@ -279,22 +279,27 @@ impl AgentCli {
     }
 
     async fn run_codex(&self, request: RunRequest) -> Result<RunResult, Error> {
-        let out_file = tempfile::NamedTempFile::new()?;
+        let out_file = temp_file(&request)?;
         let schema_file = if let Some(mut schema) = request.json_schema.clone() {
             normalize_codex_schema(&mut schema);
-            let file = tempfile::NamedTempFile::new()?;
+            let file = temp_file(&request)?;
             std::fs::write(file.path(), schema.to_string())?;
             Some(file)
         } else {
             None
         };
-        let mut command = Command::new(&self.binary);
+        let mut command = command(&self.binary, &request);
         command.arg("exec");
         if request.resume.is_some() {
             command.arg("resume");
         }
         // `-c sandbox_mode` works for `exec` and `exec resume` (which has no `-s`).
-        command.args(["--skip-git-repo-check", "-c", "sandbox_mode=\"read-only\""]);
+        let sandbox = if request.tool_policy == ToolPolicy::Workspace {
+            "sandbox_mode=\"workspace-write\""
+        } else {
+            "sandbox_mode=\"read-only\""
+        };
+        command.args(["--skip-git-repo-check", "-c", sandbox]);
         if request.resume.is_none() {
             command.args(["--color", "never"]);
             if !request.persist_session {
@@ -417,9 +422,9 @@ impl AgentCli {
         if request.resume.is_some() {
             return Err(Error::InvalidRequest("Devin cannot resume sessions".into()));
         }
-        let prompt_file = tempfile::NamedTempFile::new()?;
+        let prompt_file = temp_file(&request)?;
         std::fs::write(prompt_file.path(), request.prompt_with_system())?;
-        let mut command = Command::new(&self.binary);
+        let mut command = command(&self.binary, &request);
         command
             .arg("-p")
             .arg("--prompt-file")
@@ -519,6 +524,17 @@ pub(crate) fn validate_request(request: &RunRequest) -> Result<(), Error> {
             "session id must use ASCII letters, digits, `_` or `-`: {session:?}"
         )));
     }
+    if request.tool_policy == ToolPolicy::Workspace && request.launcher.is_empty() {
+        return Err(Error::InvalidRequest(
+            "tool policy Workspace gives the agent a shell: it needs a launcher (an OS sandbox)"
+                .into(),
+        ));
+    }
+    if let Some(first) = request.launcher.first()
+        && first.is_empty()
+    {
+        return Err(Error::InvalidRequest("launcher program is empty".into()));
+    }
     let mut names = std::collections::HashSet::new();
     for server in &request.mcp_servers {
         validate_mcp_server(server)?;
@@ -566,6 +582,8 @@ fn validate_mcp_server(server: &McpServer) -> Result<(), Error> {
 /// Claude Code built-in tools for each restricted policy. `--tools` is a whitelist, so tools
 /// added in later Claude Code versions stay off.
 const CLAUDE_WEB_TOOLS: &str = "WebSearch,WebFetch";
+/// [`ToolPolicy::Workspace`]: a coding agent without web tools, sub-agents or notebooks.
+const CLAUDE_WORKSPACE_TOOLS: &str = "Bash,Read,Edit,Write,Glob,Grep,TodoWrite";
 
 /// Applies the tool policy and MCP servers to a Claude Code command line.
 fn claude_tools(command: &mut Command, request: &RunRequest) {
@@ -598,12 +616,15 @@ fn claude_tools(command: &mut Command, request: &RunRequest) {
         command.arg("--disable-slash-commands");
         // Claude Code adds the git status of `cwd` (branch, recent commit titles, changed files)
         // to the system context. A restricted run serves untrusted prompts and must not see the
-        // host's repository state.
-        command
-            .arg("--settings")
-            .arg(r#"{"includeGitInstructions":false}"#);
+        // host's repository state. A workspace run works on `cwd`'s repository: it keeps it.
+        if request.tool_policy != ToolPolicy::Workspace {
+            command
+                .arg("--settings")
+                .arg(r#"{"includeGitInstructions":false}"#);
+        }
         let builtin = match request.tool_policy {
             ToolPolicy::Web => CLAUDE_WEB_TOOLS,
+            ToolPolicy::Workspace => CLAUDE_WORKSPACE_TOOLS,
             _ => "",
         };
         command.arg("--tools").arg(builtin);
@@ -612,8 +633,8 @@ fn claude_tools(command: &mut Command, request: &RunRequest) {
             .iter()
             .map(|s| format!("mcp__{}", s.name))
             .collect();
-        if request.tool_policy == ToolPolicy::Web {
-            allowed.extend(CLAUDE_WEB_TOOLS.split(',').map(str::to_string));
+        if matches!(request.tool_policy, ToolPolicy::Web | ToolPolicy::Workspace) {
+            allowed.extend(builtin.split(',').map(str::to_string));
         }
         if !allowed.is_empty() {
             command.arg("--allowedTools").arg(allowed.join(","));
@@ -641,7 +662,16 @@ const CODEX_RESTRICTED_FEATURES: [&str; 8] = [
 fn codex_tools(command: &mut Command, request: &RunRequest) {
     let restricted = request.tool_policy != ToolPolicy::Default;
     if restricted {
-        for feature in CODEX_RESTRICTED_FEATURES {
+        // A workspace run keeps the shell (its sandbox is `workspace-write`, see `run_codex`).
+        let keep: &[&str] = if request.tool_policy == ToolPolicy::Workspace {
+            &["shell_tool", "unified_exec"]
+        } else {
+            &[]
+        };
+        for feature in CODEX_RESTRICTED_FEATURES
+            .iter()
+            .filter(|f| !keep.contains(f))
+        {
             command.arg("--disable").arg(feature);
         }
         let search = if request.tool_policy == ToolPolicy::Web {
@@ -699,6 +729,41 @@ fn split_effort<'a>(model: &'a str, valid: &[&str]) -> Result<(&'a str, Option<&
     }
 }
 
+/// The CLI's command, behind [`RunRequest::launcher`] when there is one.
+pub(crate) fn command(binary: &Path, request: &RunRequest) -> Command {
+    match request.launcher.split_first() {
+        Some((program, args)) => {
+            let mut command = Command::new(program);
+            command.args(args).arg(binary);
+            command
+        }
+        None => Command::new(binary),
+    }
+}
+
+/// `env_clear`, then `env_remove`, then `env`.
+pub(crate) fn apply_env(command: &mut Command, request: &RunRequest) {
+    if request.env_clear {
+        command.env_clear();
+    }
+    for name in &request.env_remove {
+        command.env_remove(name);
+    }
+    command.envs(request.env.iter().map(|(k, v)| (k, v)));
+}
+
+/// A file passed to the CLI: in `cwd` behind a launcher (the sandbox sees `cwd`, not the host's
+/// temporary directory), else in the temporary directory.
+fn temp_file(request: &RunRequest) -> Result<tempfile::NamedTempFile, Error> {
+    Ok(if request.launcher.is_empty() {
+        tempfile::NamedTempFile::new()?
+    } else {
+        tempfile::Builder::new()
+            .prefix(".agent-call-")
+            .tempfile_in(&request.cwd)?
+    })
+}
+
 fn configure(command: &mut Command, request: &RunRequest, stdin: bool) {
     command
         .current_dir(&request.cwd)
@@ -706,10 +771,7 @@ fn configure(command: &mut Command, request: &RunRequest, stdin: bool) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for name in &request.env_remove {
-        command.env_remove(name);
-    }
-    command.envs(request.env.iter().map(|(k, v)| (k, v)));
+    apply_env(command, request);
 }
 
 /// Called with each stdout line as it arrives (without the newline).
