@@ -93,6 +93,7 @@ MCP servers to expose only the tools your application intends to allow.
 | `McpOnly` | tools of the request's `mcp_servers` | ✅ | ✅ | `InvalidRequest` |
 | `Web` | `McpOnly` plus built-in web search and fetch | ✅ | ✅ | `InvalidRequest` |
 | `Workspace` | shell, file reads and edits, `McpOnly` tools; needs a `launcher` | ✅ | ✅ | `InvalidRequest` |
+| `ReadFiles` | file reads and searches, `McpOnly` tools (no shell); needs a `launcher` | ✅ | `InvalidRequest` | `InvalidRequest` |
 
 ```rust
 use agent_call::{McpServer, RunRequest, ToolPolicy};

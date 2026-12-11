@@ -47,6 +47,11 @@ has a `launcher`: a command prefix (bubblewrap, a container…) the CLI is start
 files passed to the CLI (Codex output and schema, Devin prompt) are created in `cwd`, which the launcher
 must expose at the same path. `env_clear` starts the child with only the request's `env`.
 
+`ToolPolicy::ReadFiles` makes a reviewer: Claude gets `Read,Glob,Grep` only (`--tools` and
+`--allowedTools`, `dontAsk`, git status of `cwd` left out), so it reads the files but cannot run, edit or
+fetch anything. It too needs a `launcher`, since `Read` reaches any file the process can. Codex reads files
+only with its shell and rejects it, as do Devin and OpenCode.
+
 Requests may persist and resume sessions (`persist_session`, `resume`; Claude, Codex and
 OpenCode) and report progress through `on_event` (`AgentEvent::TextDelta`, `Text`, `ToolUse`).
 Resuming an unknown Claude or Codex session fails with `SessionNotFound`.

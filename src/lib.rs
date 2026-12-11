@@ -22,8 +22,9 @@ const STDERR_LIMIT: usize = 4096;
 
 /// Which tools the agent may use during a run.
 ///
-/// [`ToolPolicy::Default`] keeps each CLI's historical settings (see the README). The other
-/// policies never give the agent a shell, file access or code execution: a CLI that cannot
+/// [`ToolPolicy::Default`] keeps each CLI's historical settings (see the README). `McpOnly` and
+/// `Web` never give the agent a shell, file access or code execution; `ReadFiles` and
+/// `Workspace` do only behind a launcher (an OS sandbox). A CLI that cannot
 /// enforce a requested policy fails with [`Error::InvalidRequest`] instead of running with more
 /// power.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -44,6 +45,12 @@ pub enum ToolPolicy {
     /// [`RunRequest::launcher`]: the run is rejected with [`Error::InvalidRequest`] unless an OS
     /// sandbox (bubblewrap, a container…) wraps the CLI.
     Workspace,
+    /// A reviewer: file reads and searches (no shell, no edits, no web), request MCP tools.
+    /// Supported by Claude; Codex reads files only through its shell, so it rejects it.
+    ///
+    /// The CLI can read any file the process can reach, so like [`ToolPolicy::Workspace`] it
+    /// needs [`RunRequest::launcher`].
+    ReadFiles,
 }
 
 /// An MCP server (streamable HTTP) the agent may use during a run.
