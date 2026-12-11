@@ -917,3 +917,58 @@ async fn read_only_policies_are_unchanged_by_a_launcher() {
     assert!(a.iter().any(|x| x == r#"sandbox_mode="read-only""#));
     assert!(after(&a, "--disable").contains(&"shell_tool"));
 }
+
+#[tokio::test]
+async fn claude_read_files_reads_without_a_shell_and_needs_a_launcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = AgentCli::with_binary(
+        Provider::Claude,
+        recording_cli(dir.path(), "claude", CLAUDE_OK),
+    )
+    .unwrap();
+    let bare = RunRequest {
+        tool_policy: ToolPolicy::ReadFiles,
+        launcher: vec![],
+        ..workspace(dir.path())
+    };
+    let error = cli.run(bare).await.unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidRequest(ref m) if m.contains("launcher")),
+        "{error}"
+    );
+    assert!(!dir.path().join("args").exists(), "never started");
+    let req = RunRequest {
+        tool_policy: ToolPolicy::ReadFiles,
+        ..workspace(dir.path())
+    };
+    assert_eq!(cli.run(req).await.unwrap().text, "ok");
+    let a = args(dir.path());
+    assert_eq!(after(&a, "--tools"), ["Read,Glob,Grep"]);
+    assert_eq!(after(&a, "--allowedTools"), ["mcp__kb,Read,Glob,Grep"]);
+    assert_eq!(after(&a, "--permission-mode"), ["dontAsk"]);
+    assert!(
+        !a.iter()
+            .any(|x| x.contains("Bash") || x.contains("Edit") || x.contains("Write"))
+    );
+    assert!(a.iter().any(|x| x == "--disable-slash-commands"));
+}
+
+#[tokio::test]
+async fn codex_rejects_read_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = AgentCli::with_binary(
+        Provider::Codex,
+        recording_cli(dir.path(), "codex", CODEX_OK),
+    )
+    .unwrap();
+    let req = RunRequest {
+        tool_policy: ToolPolicy::ReadFiles,
+        ..workspace(dir.path())
+    };
+    let error = cli.run(req).await.unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidRequest(ref m) if m.contains("ReadFiles")),
+        "{error}"
+    );
+    assert!(!dir.path().join("args").exists(), "never started");
+}

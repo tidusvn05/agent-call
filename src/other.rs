@@ -279,6 +279,12 @@ impl AgentCli {
     }
 
     async fn run_codex(&self, request: RunRequest) -> Result<RunResult, Error> {
+        if request.tool_policy == ToolPolicy::ReadFiles {
+            // Codex reads files through its shell: it cannot read without one.
+            return Err(Error::InvalidRequest(
+                "codex cannot enforce tool policy ReadFiles (it reads files with its shell)".into(),
+            ));
+        }
         let out_file = temp_file(&request)?;
         let schema_file = if let Some(mut schema) = request.json_schema.clone() {
             normalize_codex_schema(&mut schema);
@@ -530,6 +536,12 @@ pub(crate) fn validate_request(request: &RunRequest) -> Result<(), Error> {
                 .into(),
         ));
     }
+    if request.tool_policy == ToolPolicy::ReadFiles && request.launcher.is_empty() {
+        return Err(Error::InvalidRequest(
+            "tool policy ReadFiles reads any file the process reaches: it needs a launcher (an OS sandbox)"
+                .into(),
+        ));
+    }
     if let Some(first) = request.launcher.first()
         && first.is_empty()
     {
@@ -584,6 +596,8 @@ fn validate_mcp_server(server: &McpServer) -> Result<(), Error> {
 const CLAUDE_WEB_TOOLS: &str = "WebSearch,WebFetch";
 /// [`ToolPolicy::Workspace`]: a coding agent without web tools, sub-agents or notebooks.
 const CLAUDE_WORKSPACE_TOOLS: &str = "Bash,Read,Edit,Write,Glob,Grep,TodoWrite";
+/// [`ToolPolicy::ReadFiles`]: reading and searching files only.
+const CLAUDE_READ_TOOLS: &str = "Read,Glob,Grep";
 
 /// Applies the tool policy and MCP servers to a Claude Code command line.
 fn claude_tools(command: &mut Command, request: &RunRequest) {
@@ -625,6 +639,7 @@ fn claude_tools(command: &mut Command, request: &RunRequest) {
         let builtin = match request.tool_policy {
             ToolPolicy::Web => CLAUDE_WEB_TOOLS,
             ToolPolicy::Workspace => CLAUDE_WORKSPACE_TOOLS,
+            ToolPolicy::ReadFiles => CLAUDE_READ_TOOLS,
             _ => "",
         };
         command.arg("--tools").arg(builtin);
@@ -633,7 +648,10 @@ fn claude_tools(command: &mut Command, request: &RunRequest) {
             .iter()
             .map(|s| format!("mcp__{}", s.name))
             .collect();
-        if matches!(request.tool_policy, ToolPolicy::Web | ToolPolicy::Workspace) {
+        if matches!(
+            request.tool_policy,
+            ToolPolicy::Web | ToolPolicy::Workspace | ToolPolicy::ReadFiles
+        ) {
             allowed.extend(builtin.split(',').map(str::to_string));
         }
         if !allowed.is_empty() {
